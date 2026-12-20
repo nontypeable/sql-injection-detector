@@ -1,0 +1,18 @@
+# Build artifacts
+/sast
+/a.out
+*.exe
+*.test
+*.out
+
+# Generated AIR dump (use `sast -air` to regenerate)
+/air.json
+
+# Local editor and OS files
+.DS_Store
+.idea/
+.playwright-mcp/
+.claude/settings.local.json
+
+# Scratch area
+playground/
