@@ -1,23 +1,28 @@
 package air
 
-const Version = 1
+const Version = 2
 
 type ValueID int
 
 type Op string
 
 const (
-	OpCall    Op = "call"
-	OpConcat  Op = "concat"
-	OpBinOp   Op = "binop"
-	OpConst   Op = "const"
-	OpRef     Op = "ref" // ссылка на функцию, глобальную переменную и т.п.
-	OpExtract Op = "extract"
-	OpPhi     Op = "phi"
-	OpBranch  Op = "branch"
-	OpJump    Op = "jump"
-	OpReturn  Op = "return"
-	OpUnknown Op = "unknown" // инструкция SSA, которую AIR пока не понимает
+	OpCall      Op = "call"
+	OpConcat    Op = "concat"
+	OpBinOp     Op = "binop"
+	OpConst     Op = "const"
+	OpRef       Op = "ref" // ссылка на функцию, глобальную переменную и т.п.
+	OpExtract   Op = "extract"
+	OpPhi       Op = "phi"
+	OpBranch    Op = "branch"
+	OpJump      Op = "jump"
+	OpReturn    Op = "return"
+	OpAlloc     Op = "alloc"      // адрес нового объекта, const — тип объекта
+	OpLoad      Op = "load"       // чтение по адресу args[0]
+	OpStore     Op = "store"      // запись args[1] по адресу args[0], без результата
+	OpField     Op = "field"      // значение поля index структуры args[0]
+	OpFieldAddr Op = "field_addr" // адрес поля index структуры по адресу args[0]
+	OpUnknown   Op = "unknown"    // инструкция SSA, которую AIR пока не понимает
 )
 
 // NoValue — ID инструкции, которая не определяет значения (jump, return, store).
@@ -50,7 +55,7 @@ type Instr struct {
 	Callee string    `json:"callee,omitempty"` // для вызова: имя функции
 	Args   []ValueID `json:"args,omitempty"`   // на какие значения ссылается инструкция
 	Const  string    `json:"const,omitempty"`  // для константы: её значение; для прочих — уточнение вида
-	Index  int       `json:"index,omitempty"`  // для extract: номер элемента кортежа
+	Index  int       `json:"index,omitempty"`  // для extract/field/field_addr: номер элемента или поля (с 0)
 }
 
 type Pos struct {
