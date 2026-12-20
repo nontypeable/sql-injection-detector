@@ -1,0 +1,232 @@
+---
+--- Спайк: AIR как термы Maude, нормализация (память/копии) и taint-анализ.
+---
+--- Модуль не содержит конкретной программы: её подключает сгенерированный
+--- air2maude файл (см. spike/maude/run.sh).
+---
+
+mod AIR-TAINT is
+  protecting BOOL .
+  protecting NAT .
+  protecting STRING .
+
+  --- Инструкции AIR.
+  sorts Vals Instr Instrs .
+  op noVals : -> Vals [ctor] .
+  op vc : Nat Vals -> Vals [ctor] .
+  op iCall : Nat String Vals -> Instr [ctor] .
+  op iConcat : Nat Vals -> Instr [ctor] .
+  op iProp : Nat Vals -> Instr [ctor] .          --- extract/phi/field/unknown: taint по аргументам
+  op iPure : Nat -> Instr [ctor] .               --- const/ref/binop: значения не tainted
+  op iAlloc : Nat String -> Instr [ctor] .
+  op iFaddr : Nat Nat Nat -> Instr [ctor] .      --- результат, база, номер поля
+  op iLoad : Nat Nat -> Instr [ctor] .           --- результат, адрес
+  op iStore : Nat Nat -> Instr [ctor] .          --- адрес, значение
+  op noInstrs : -> Instrs [ctor] .
+  op iIns : Instr Instrs -> Instrs [ctor] .
+
+  --- Taint: множество пар src(значение, источник).
+  sorts Taint Taints .
+  subsort Taint < Taints .
+  op noTaint : -> Taints [ctor] .
+  op _,_ : Taints Taints -> Taints [ctor assoc comm id: noTaint] .
+  op src : Nat Nat -> Taint [ctor] .
+
+  --- Findings: список пар (источник, сток).
+  sorts Finding Findings .
+  op finding : Nat Nat -> Finding [ctor] .
+  op noFindings : -> Findings [ctor] .
+  op fcons : Finding Findings -> Findings [ctor] .
+  op _++_ : Findings Findings -> Findings .
+  eq noFindings ++ Fs = Fs .
+  eq fcons(X, Xs) ++ Fs = fcons(X, (Xs ++ Fs)) .
+
+  --- Model Registry.
+  op isSource : String -> Bool .
+  eq isSource("(*net/http.Request).FormValue") = true .
+  eq isSource(C) = false [owise] .
+
+  op isSink : String -> Bool .
+  eq isSink("(*database/sql.DB).Query") = true .
+  eq isSink("(*database/sql.DB).QueryRow") = true .
+  eq isSink("(*database/sql.DB).Exec") = true .
+  eq isSink(C) = false [owise] .
+
+  vars I J V W Src O N : Nat .
+  vars K K0 : Key .
+  var C : String .
+  var Ty : String .
+  vars As Vs : Vals .
+  var In : Instr .
+  vars Is Rest : Instrs .
+  var X : Finding .
+  var Xs : Findings .
+  var Acc : Instrs .
+  vars F Fs : Findings .
+  var Ts : Taints .
+
+  --- Поиск источника значения в taint-множестве (0 = не tainted).
+  op sourceOf : Nat Taints -> Nat .
+  eq sourceOf(V, noTaint) = 0 .
+  eq sourceOf(V, (src(V, Src), Ts)) = Src .
+  eq sourceOf(V, Ts) = 0 [owise] .
+
+  --- Источник первого tainted-аргумента (0 = среди аргументов нет tainted).
+  op anySource : Vals Taints -> Nat .
+  eq anySource(noVals, Ts) = 0 .
+  eq anySource(vc(V, Vs), Ts) =
+    if sourceOf(V, Ts) == 0
+    then anySource(Vs, Ts)
+    else sourceOf(V, Ts)
+    fi .
+
+  --- Второй аргумент вызова (у метода первым идёт получатель).
+  op second : Vals -> Nat .
+  eq second(vc(V, vc(W, Vs))) = W .
+  eq second(Vs) = 0 [owise] .
+
+  --- Если среди аргументов есть tainted, пометить результат.
+  op propagate : Nat Vals Taints -> Taints .
+  ceq propagate(I, As, Ts) = (src(I, anySource(As, Ts)), Ts)
+      if anySource(As, Ts) =/= 0 .
+  eq propagate(I, As, Ts) = Ts [owise] .
+
+  --- Сырой taint-проход по AIR (без нормализации).
+  op taintStep : Instr Taints -> Taints .
+  eq taintStep(iCall(I, C, As), Ts) =
+    if isSource(C)
+    then (src(I, I), Ts)
+    else if isSink(C)
+         then Ts
+         else propagate(I, As, Ts)
+         fi
+    fi .
+  eq taintStep(iConcat(I, As), Ts) = propagate(I, As, Ts) .
+  eq taintStep(iProp(I, As), Ts) = propagate(I, As, Ts) .
+  eq taintStep(iPure(I), Ts) = Ts .
+  eq taintStep(iAlloc(I, Ty), Ts) = Ts .
+  eq taintStep(iFaddr(I, V, J), Ts) = propagate(I, vc(V, noVals), Ts) .
+  eq taintStep(iLoad(I, V), Ts) = propagate(I, vc(V, noVals), Ts) .
+  eq taintStep(iStore(V, W), Ts) = Ts .
+
+  op taintRun : Instrs Taints -> Taints .
+  eq taintRun(noInstrs, Ts) = Ts .
+  eq taintRun(iIns(In, Rest), Ts) = taintRun(Rest, taintStep(In, Ts)) .
+
+  --- Проверка стоков.
+  op check : Instr Taints -> Findings .
+  eq check(iCall(I, C, As), Ts) =
+    if isSink(C) and sourceOf(second(As), Ts) =/= 0
+    then fcons(finding(sourceOf(second(As), Ts), I), noFindings)
+    else noFindings
+    fi .
+  eq check(In, Ts) = noFindings [owise] .
+
+  op taintFindings : Instrs Taints Findings -> Findings .
+  eq taintFindings(noInstrs, Ts, Fs) = Fs .
+  eq taintFindings(iIns(In, Rest), Ts, Fs) =
+    taintFindings(Rest, Ts, Fs ++ check(In, Ts)) .
+
+  --- ===================== Нормализация =====================
+
+  --- Подстановка значений: sc(старое, новое).
+  sort Subst .
+  op noSub : -> Subst [ctor] .
+  op sc : Nat Nat Subst -> Subst [ctor] .
+  op resolve : Nat Subst -> Nat .
+  eq resolve(V, noSub) = V .
+  eq resolve(V, sc(O, N, Su)) =
+    if V == O then resolve(N, Su) else resolve(V, Su) fi .
+  op resolveVals : Vals Subst -> Vals .
+  eq resolveVals(noVals, Su) = noVals .
+  eq resolveVals(vc(V, Vs), Su) = vc(resolve(V, Su), resolveVals(Vs, Su)) .
+
+  --- Память: ячейка = (объект, номер поля) -> значение.
+  sort Key MaybeVal Mem .
+  op cell : Nat Nat -> Key [ctor] .
+  op noVal : -> MaybeVal [ctor] .
+  op found : Nat -> MaybeVal [ctor] .
+  op noMem : -> Mem [ctor] .
+  op mc : Key Nat Mem -> Mem [ctor] .
+  op sameKey : Key Key -> Bool .
+  vars B1 I1 B2 I2 : Nat .
+  eq sameKey(cell(B1, I1), cell(B2, I2)) = (B1 == B2) and (I1 == I2) .
+  op lookupMem : Key Mem -> MaybeVal .
+  eq lookupMem(cell(B1, I1), noMem) = noVal .
+  eq lookupMem(cell(B1, I1), mc(cell(B2, I2), V, Me)) =
+    if sameKey(cell(B1, I1), cell(B2, I2))
+    then found(V)
+    else lookupMem(cell(B1, I1), Me)
+    fi .
+
+  --- Адреса полей: значение field_addr -> ячейка.
+  sorts MaybeKey Keys .
+  op noKey : -> MaybeKey [ctor] .
+  op foundK : Key -> MaybeKey [ctor] .
+  op noKeys : -> Keys [ctor] .
+  op kc : Nat Key Keys -> Keys [ctor] .
+  op keyOf : Nat Keys -> MaybeKey .
+  eq keyOf(V, noKeys) = noKey .
+  eq keyOf(V, kc(J, K, Km)) = if V == J then foundK(K) else keyOf(V, Km) fi .
+
+  var Su : Subst .
+  var Me : Mem .
+  var Km : Keys .
+
+  op asMaybe : MaybeKey Mem -> MaybeVal .
+  eq asMaybe(foundK(K), Me) = lookupMem(K, Me) .
+  eq asMaybe(noKey, Me) = noVal .
+  op loadValue : Nat Keys Mem -> MaybeVal .
+  eq loadValue(V, Km, Me) = asMaybe(keyOf(V, Km), Me) .
+  op isFound : MaybeVal -> Bool .
+  eq isFound(found(V)) = true .
+  eq isFound(noVal) = false .
+  op addSub : MaybeVal Nat Subst -> Subst .
+  eq addSub(found(V), J, Su) = sc(J, V, Su) .
+  eq addSub(noVal, J, Su) = Su .
+  op applyStore : MaybeKey Nat Mem -> Mem .
+  eq applyStore(foundK(K), V, Me) = mc(K, V, Me) .
+  eq applyStore(noKey, V, Me) = Me .
+
+  sort State .
+  op state : Subst Mem Keys -> State [ctor] .
+
+  op revI : Instrs Instrs -> Instrs .
+  eq revI(noInstrs, Rest) = Rest .
+  eq revI(iIns(In, Is), Rest) = revI(Is, iIns(In, Rest)) .
+
+  --- Свёртка AIR в нормализованный список:
+  --- field_addr/store/load схлопываются через память, результат load
+  --- подставляется в аргументы последующих инструкций.
+  op norm : Instrs State Instrs -> Instrs .
+  eq norm(noInstrs, state(Su, Me, Km), Acc) = Acc .
+  eq norm(iIns(iCall(I, C, As), Rest), state(Su, Me, Km), Acc) =
+    norm(Rest, state(Su, Me, Km),
+         iIns(iCall(I, C, resolveVals(As, Su)), Acc)) .
+  eq norm(iIns(iConcat(I, As), Rest), state(Su, Me, Km), Acc) =
+    norm(Rest, state(Su, Me, Km),
+         iIns(iConcat(I, resolveVals(As, Su)), Acc)) .
+  eq norm(iIns(iProp(I, As), Rest), state(Su, Me, Km), Acc) =
+    norm(Rest, state(Su, Me, Km),
+         iIns(iProp(I, resolveVals(As, Su)), Acc)) .
+  eq norm(iIns(iPure(I), Rest), state(Su, Me, Km), Acc) =
+    norm(Rest, state(Su, Me, Km), iIns(iPure(I), Acc)) .
+  eq norm(iIns(iAlloc(I, Ty), Rest), state(Su, Me, Km), Acc) =
+    norm(Rest, state(Su, Me, Km), Acc) .
+  eq norm(iIns(iFaddr(I, V, J), Rest), state(Su, Me, Km), Acc) =
+    norm(Rest, state(Su, Me, kc(I, cell(resolve(V, Su), J), Km)), Acc) .
+  eq norm(iIns(iStore(V, W), Rest), state(Su, Me, Km), Acc) =
+    norm(Rest,
+         state(Su, applyStore(keyOf(V, Km), resolve(W, Su), Me), Km),
+         Acc) .
+  eq norm(iIns(iLoad(I, V), Rest), state(Su, Me, Km), Acc) =
+    norm(Rest,
+         state(addSub(loadValue(V, Km, Me), I, Su), Me, Km),
+         if isFound(loadValue(V, Km, Me))
+         then Acc
+         else iIns(iLoad(I, resolve(V, Su)), Acc)
+         fi) .
+
+  op normalize : Instrs -> Instrs .
+  eq normalize(Is) = revI(norm(Is, state(noSub, noMem, noKeys), noInstrs), noInstrs) .
+endm
